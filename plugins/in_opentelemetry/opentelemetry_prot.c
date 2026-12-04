@@ -22,9 +22,7 @@
 #include <fluent-bit/flb_error.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_time.h>
-#include <fluent-bit/flb_gzip.h>
-#include <fluent-bit/flb_snappy.h>
-#include <fluent-bit/flb_zstd.h>
+#include <fluent-bit/flb_compression.h>
 #include <fluent-bit/flb_mp.h>
 #include <fluent-bit/flb_log_event_encoder.h>
 #include <fluent-bit/flb_opentelemetry.h>
@@ -72,95 +70,6 @@ static int is_profiles_export_path(const char *path)
     }
 
     return FLB_FALSE;
-}
-
-static \
-int uncompress_zlib(struct flb_opentelemetry *ctx,
-                    char **output_buffer,
-                    size_t *output_size,
-                    char *input_buffer,
-                    size_t input_size)
-{
-    flb_plg_warn(ctx->ins, "zlib decompression is not supported");
-    return -1;
-}
-
-static \
-int uncompress_zstd(struct flb_opentelemetry *ctx,
-                    char **output_buffer,
-                    size_t *output_size,
-                    char *input_buffer,
-                    size_t input_size)
-{
-    int ret;
-
-    ret = flb_zstd_uncompress(input_buffer,
-                              input_size,
-                              (void *) output_buffer,
-                              output_size);
-
-    if (ret != 0) {
-        flb_plg_error(ctx->ins, "zstd decompression failed");
-        return -1;
-    }
-
-    return 1;
-}
-
-static \
-int uncompress_deflate(struct flb_opentelemetry *ctx,
-                       char **output_buffer,
-                       size_t *output_size,
-                       char *input_buffer,
-                       size_t input_size)
-{
-    flb_plg_warn(ctx->ins, "deflate decompression is not supported");
-    return -1;
-}
-
-static \
-int uncompress_snappy(struct flb_opentelemetry *ctx,
-                      char **output_buffer,
-                      size_t *output_size,
-                      char *input_buffer,
-                      size_t input_size)
-{
-    int ret;
-
-    ret = flb_snappy_uncompress_framed_data(input_buffer,
-                                            input_size,
-                                            output_buffer,
-                                            output_size);
-
-    if (ret != 0) {
-        flb_plg_error(ctx->ins, "snappy decompression failed");
-        return -1;
-    }
-
-    return 1;
-}
-
-static \
-int uncompress_gzip(struct flb_opentelemetry *ctx,
-                    char **output_buffer,
-                    size_t *output_size,
-                    char *input_buffer,
-                    size_t input_size)
-{
-    int ret;
-
-    ret = flb_gzip_uncompress(input_buffer,
-                              input_size,
-                              (void *) output_buffer,
-                              output_size);
-
-    if (ret == -1) {
-        flb_error("[opentelemetry] gzip decompression failed");
-
-        return -1;
-    }
-
-    return 1;
 }
 
 /*
@@ -788,6 +697,210 @@ static int send_ingress_busy_response_ng(struct flb_http_response *response,
                             "server overloaded: deferred ingress queue is full\n");
 }
 
+static const ProtobufCMessageDescriptor *protobuf_request_descriptor(struct flb_http_request *request)
+{
+    if (opentelemetry_is_protobuf_content_type(request->content_type) != FLB_TRUE) {
+        return NULL;
+    }
+    if (is_profiles_export_path(request->path)) {
+        return
+            &opentelemetry__proto__collector__profiles__v1development__export_profiles_service_request__descriptor;
+    }
+    else if (strstr(request->path, "metrics") || strstr(request->path, "metric.v1")) {
+        return
+            &opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__descriptor;
+    }
+    else if (strstr(request->path, "traces") || strstr(request->path, "trace.v1")) {
+        return
+            &opentelemetry__proto__collector__trace__v1__export_trace_service_request__descriptor;
+    }
+    else {
+        return
+            &opentelemetry__proto__collector__logs__v1__export_logs_service_request__descriptor;
+    }
+}
+
+static size_t grpc_frame_size(const unsigned char *header)
+{
+    return ((uint32_t) header[1] << 24) | ((uint32_t) header[2] << 16) |
+           ((uint32_t) header[3] << 8) | (uint32_t) header[4];
+}
+
+struct otlp_compressed_frame {
+    char *payload;
+    size_t size;
+    struct cfl_list _head;
+};
+
+static void destroy_grpc_frames(struct cfl_list *frames)
+{
+    struct cfl_list *head;
+    struct cfl_list *tmp;
+    struct otlp_compressed_frame *frame;
+
+    cfl_list_foreach_safe(head, tmp, frames) {
+        frame = cfl_list_entry(head, struct otlp_compressed_frame, _head);
+        flb_free(frame->payload);
+        cfl_list_del(head);
+        flb_free(frame);
+    }
+}
+
+static int prepare_grpc_frames(struct flb_opentelemetry *context,
+                               struct flb_http_request *request,
+                               struct flb_http_response *response,
+                               struct cfl_list *frames)
+{
+    size_t offset = 0;
+    size_t body_size = cfl_sds_len(request->body);
+    size_t remaining = context->request_max_size;
+    size_t decode_remaining = context->protobuf_decode_max_size;
+    const ProtobufCMessageDescriptor *descriptor = protobuf_request_descriptor(request);
+    int frames_remaining = context->grpc_max_frames;
+    char *payload;
+    size_t payload_size;
+    size_t size;
+    size_t encoding_size;
+    char *encoding;
+    unsigned char *header;
+    struct otlp_compressed_frame *frame;
+    int ret;
+    int algorithm;
+    int status = 3;
+    const char *message = "invalid gRPC packet";
+
+    if (body_size == 0) {
+        goto error;
+    }
+
+    while (offset < body_size) {
+        if (frames_remaining == 0) {
+            status = 8;
+            message = "too many gRPC frames";
+            goto error;
+        }
+        frames_remaining--;
+        if (body_size - offset < 5) {
+            goto error;
+        }
+        header = (unsigned char *) request->body + offset;
+        size = grpc_frame_size(header);
+        if (header[0] > 1 || size == 0 || size > body_size - offset - 5) {
+            goto error;
+        }
+        if (size > context->request_max_size) {
+            status = 8;
+            message = "gRPC message size exceeds limit";
+            goto error;
+        }
+
+        if (header[0] == 1) {
+            ret = http_header_lookup(HTTP_PROTOCOL_VERSION_20, request,
+                                     "grpc-encoding", &encoding, &encoding_size);
+            if (ret == -1) {
+                message = "missing gRPC encoding";
+                goto error;
+            }
+            if (encoding_size == 4 && strncasecmp(encoding, "gzip", 4) == 0) {
+                algorithm = FLB_COMPRESSION_ALGORITHM_GZIP;
+            }
+            else if (encoding_size == 4 && strncasecmp(encoding, "zstd", 4) == 0) {
+                algorithm = FLB_COMPRESSION_ALGORITHM_ZSTD;
+            }
+            else if (encoding_size == 6 && strncasecmp(encoding, "snappy", 6) == 0) {
+                algorithm = FLB_COMPRESSION_ALGORITHM_SNAPPY;
+            }
+            else {
+                status = 12;
+                message = "unsupported gRPC encoding";
+                goto error;
+            }
+            frame = flb_calloc(1, sizeof(*frame));
+            if (frame == NULL) {
+                status = 13;
+                message = "cannot allocate gRPC frame";
+                goto error;
+            }
+            cfl_list_add(&frame->_head, frames);
+            ret = flb_decompress_buffer(algorithm, header + 5, size, remaining,
+                                         (void **) &frame->payload, &frame->size);
+            if (ret != FLB_DECOMPRESSOR_SUCCESS) {
+                status = ret == FLB_DECOMPRESSOR_LIMIT_EXCEEDED ? 8 : 13;
+                message = ret == FLB_DECOMPRESSOR_LIMIT_EXCEEDED ?
+                          "expanded gRPC payload size exceeds limit" : "decompression error";
+                goto error;
+            }
+            payload = frame->payload;
+            payload_size = frame->size;
+        }
+        else {
+            payload = (char *) header + 5;
+            payload_size = size;
+        }
+        if (payload_size > remaining) {
+            status = 8;
+            message = "expanded gRPC payload size exceeds limit";
+            goto error;
+        }
+        remaining -= payload_size;
+        if (descriptor != NULL) {
+            ret = flb_opentelemetry_protobuf_validate_with_budget(
+                    descriptor, payload, payload_size, &decode_remaining);
+            if (ret != 0) {
+                status = ret == FLB_OTEL_PROTOBUF_LIMIT_EXCEEDED ? 8 : 3;
+                message = "protobuf decode budget exceeded or invalid payload";
+                goto error;
+            }
+        }
+        offset += 5 + size;
+    }
+    return 0;
+
+error:
+    destroy_grpc_frames(frames);
+    send_grpc_error_response_ng(response, status, message);
+    return -1;
+}
+
+int opentelemetry_prot_authorize_ng(struct flb_http_request *request,
+                                     struct flb_http_response *response)
+{
+    struct flb_opentelemetry *context;
+    char *auth_header;
+    size_t auth_len = 0;
+    int grpc_request;
+    int ret;
+
+    context = (struct flb_opentelemetry *) response->stream->user_data;
+    grpc_request = request->path != NULL &&
+                   strncmp(request->path, "/opentelemetry.proto.",
+                           sizeof("/opentelemetry.proto.") - 1) == 0;
+
+    if (context->oauth2_ctx) {
+        auth_header = flb_http_request_get_header(request, "authorization");
+        if (auth_header != NULL) {
+            auth_len = strlen(auth_header);
+        }
+
+        ret = flb_oauth2_jwt_validate(context->oauth2_ctx, auth_header, auth_len);
+        if (ret != FLB_OAUTH2_JWT_OK) {
+            flb_plg_error(context->ins,
+                          "OAuth2 validation failed: %s (rejecting request with 401)",
+                          flb_oauth2_jwt_status_message(ret));
+
+            if (grpc_request) {
+                send_grpc_error_response_ng(response, 16, "unauthorized");
+            }
+            else {
+                send_response_ng(response, 401, NULL);
+            }
+
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /*
  * Protocol handle for requests coming from HTTP/2 server backend. Note that
  * if the payload is compressed (Content-Encoding) it will be decompressed
@@ -800,26 +913,25 @@ int opentelemetry_prot_handle_ng(struct flb_http_request *request,
                                  struct flb_http_response *response)
 {
     int ret = -1;
-    size_t auth_len = 0;
     int grpc_request = FLB_FALSE;
-    int grpc_uncompressed = FLB_FALSE;
-    size_t grpc_offset = 0;
-    uint64_t  grpc_size = 0;
     flb_sds_t tag = NULL;
-    char *auth_header = NULL;
     char payload_type;
-    char *encoding = NULL;
-    size_t encoding_size = 0;
-    char *buf = (char *) request->body;
-    size_t request_body_size = 0;
     char *payload = NULL;
     size_t payload_size = 0;
-    size_t max_grpc_size = 16 * 1024 * 1024; /* 16M limit per message */
+    size_t logs_remaining;
+    size_t decode_remaining;
+    size_t offset = 0;
+    unsigned char *header;
+    const ProtobufCMessageDescriptor *descriptor;
     struct flb_opentelemetry *context;
+    struct cfl_list frames;
+    struct otlp_compressed_frame *frame = NULL;
 
+    cfl_list_init(&frames);
     context = (struct flb_opentelemetry *) response->stream->user_data;
+    logs_remaining = context->logs_max_size;
 
-    if (request->path[0] != '/') {
+    if (request->path == NULL || request->path[0] != '/') {
         send_response_ng(response, 400, "error: invalid request\n");
         return -1;
     }
@@ -857,29 +969,6 @@ int opentelemetry_prot_handle_ng(struct flb_http_request *request,
         return -1;
     }
 
-    if (context->oauth2_ctx) {
-        auth_header = flb_http_request_get_header(request, "authorization");
-        if (auth_header != NULL) {
-            auth_len = strlen(auth_header);
-        }
-
-        ret = flb_oauth2_jwt_validate(context->oauth2_ctx, auth_header, auth_len);
-        if (ret != FLB_OAUTH2_JWT_OK) {
-            flb_plg_error(context->ins,
-                          "OAuth2 validation failed: %s (rejecting request with 401)",
-                          flb_oauth2_jwt_status_message(ret));
-
-            if (grpc_request) {
-                send_grpc_error_response_ng(response, 16, "unauthorized");
-            }
-            else {
-                send_response_ng(response, 401, NULL);
-            }
-
-            return -1;
-        }
-    }
-
     if (request->method != HTTP_METHOD_POST) {
         if (grpc_request) {
             send_grpc_error_response_ng(response, 3, "invalid HTTP method");
@@ -910,7 +999,6 @@ int opentelemetry_prot_handle_ng(struct flb_http_request *request,
         }
         return -1;
     }
-    request_body_size = cfl_sds_len(request->body);
 
     /* If this is a gRPC request validate the content-type */
     if (grpc_request && request->content_type == NULL) {
@@ -922,96 +1010,41 @@ int opentelemetry_prot_handle_ng(struct flb_http_request *request,
     if (grpc_request &&
         opentelemetry_is_grpc_content_type(request->content_type) == FLB_TRUE) {
 
+        /* No signal is ingested until all frames pass bounded decompression. */
+        if (prepare_grpc_frames(context, request, response, &frames) != 0) {
+            return -1;
+        }
+
 next_grpc_message:
-
-        if (grpc_offset > request_body_size ||
-            request_body_size - grpc_offset < 5) {
-            send_grpc_error_response_ng(response, 3, "invalid gRPC packet");
-            return -1;
+        /* Replay validated headers. Only compressed payloads need staging. */
+        header = (unsigned char *) request->body + offset;
+        payload_size = grpc_frame_size(header);
+        offset += 5 + payload_size;
+        payload = (char *) header + 5;
+        if (header[0] == 1) {
+            frame = cfl_list_entry_first(&frames, struct otlp_compressed_frame, _head);
+            payload = frame->payload;
+            payload_size = frame->size;
         }
-
-        /* gRPC message size */
-        grpc_size = ((uint64_t) (uint8_t) buf[1] << 24) |
-                    ((uint64_t) (uint8_t) buf[2] << 16) |
-                    ((uint64_t) (uint8_t) buf[3] << 8)  |
-                    ((uint64_t) (uint8_t) buf[4]);
-
-        if (grpc_size == 0 || grpc_size > max_grpc_size) {
-            send_grpc_error_response_ng(response, 3, "gRPC message size out of valid range");
-            return -1;
-        }
-
-        if (request_body_size - grpc_offset < grpc_size + 5) {
-            send_grpc_error_response_ng(response, 3, "invalid gRPC packet");
-            return -1;
-        }
-
-        /* check if the message is compressed */
-        if (buf[0] == 0x1) {
-            /* get compression type */
-            ret = http_header_lookup(HTTP_PROTOCOL_VERSION_20, request,
-                                     "grpc-encoding", &encoding, &encoding_size);
-
-            /* malformed gRPC message */
-            if (ret == -1) {
-                send_grpc_error_response_ng(response, 3, "missing gRPC encoding");
-                return -1;
-            }
-
-            /* buf: skip header */
-            buf += 5;
-
-            if (strncasecmp(encoding, "gzip", 4) == 0 && encoding_size == 4) {
-                ret = uncompress_gzip(context,
-                                      &payload, &payload_size,
-                                      buf, grpc_size);
-            }
-            else if (strncasecmp(encoding, "zlib", 4) == 0 && encoding_size == 4) {
-                ret = uncompress_zlib(context,
-                                      &payload, &payload_size,
-                                      buf, grpc_size);
-            }
-            else if (strncasecmp(encoding, "zstd", 4) == 0 && encoding_size == 4) {
-                ret = uncompress_zstd(context,
-                                      &payload, &payload_size,
-                                      buf, grpc_size);
-            }
-            else if (strncasecmp(encoding, "snappy", 6) == 0 && encoding_size == 6) {
-                ret = uncompress_snappy(context,
-                                        &payload, &payload_size,
-                                        buf, grpc_size);
-            }
-            else if (strncasecmp(encoding, "deflate", 7) == 0 && encoding_size == 7) {
-                ret = uncompress_deflate(context,
-                                        &payload, &payload_size,
-                                        buf, grpc_size);
-            }
-            else {
-                send_grpc_error_response_ng(response, 12, "unsupported gRPC encoding");
-                return -1;
-            }
-
-            if (ret <= 0) {
-                send_grpc_error_response_ng(response, 13, "decompression error");
-                return -1;
-            }
-
-            grpc_uncompressed = FLB_TRUE;
-        }
-        else {
-            /* uncompressed payload */
-            payload = buf + 5;
-            payload_size = grpc_size;
-            grpc_uncompressed = FLB_FALSE;
-        }
-
-        /* mark the end of this gRPC message */
-        grpc_offset += grpc_size + 5;
     }
     else {
         grpc_request = FLB_FALSE;
         payload = request->body;
         payload_size = cfl_sds_len(request->body);
+        if (payload_size > context->request_max_size) {
+            send_response_ng(response, 413, "OTLP request size exceeds limit\n");
+            return -1;
+        }
+        descriptor = protobuf_request_descriptor(request);
+        decode_remaining = context->protobuf_decode_max_size;
+        ret = descriptor == NULL ? 0 : flb_opentelemetry_protobuf_validate_with_budget(
+                descriptor, payload, payload_size, &decode_remaining);
+        if (ret != 0) {
+            send_response_ng(response,
+                    ret == FLB_OTEL_PROTOBUF_LIMIT_EXCEEDED ? 413 : 400,
+                    "protobuf decode budget exceeded or invalid payload\n");
+            return -1;
+        }
     }
 
     if (strcmp(request->path, "/v1/metrics") == 0 ||
@@ -1069,8 +1102,9 @@ next_grpc_message:
             goto cleanup;
         }
 
-        ret = opentelemetry_process_logs(context, request->content_type, tag, flb_sds_len(tag),
-                                         payload, payload_size);
+        ret = opentelemetry_process_logs_with_budget(context, request->content_type,
+                                                      tag, flb_sds_len(tag),
+                                                      payload, payload_size, &logs_remaining);
     }
     else if (context->profile_support_enabled &&
              is_profiles_export_path(request->path) == FLB_TRUE) {
@@ -1091,17 +1125,19 @@ next_grpc_message:
 
 cleanup:
     if (grpc_request) {
-        /* check if we have uncompressed a gRPC message, if so, release it */
-        if (grpc_uncompressed == FLB_TRUE) {
-            flb_free(payload);
-            grpc_uncompressed = FLB_FALSE;
+        if (frame != NULL) {
+            flb_free(frame->payload);
+            cfl_list_del(&frame->_head);
+            flb_free(frame);
+            frame = NULL;
         }
 
-        /* check if we have more gRPC messages to process */
-        if (grpc_offset < request_body_size) {
-            buf = (char *) request->body + grpc_offset;
+        if (ret == 0 && offset < cfl_sds_len(request->body)) {
+            flb_sds_destroy(tag);
+            tag = NULL;
             goto next_grpc_message;
         }
+        destroy_grpc_frames(&frames);
 
         if (ret == FLB_INPUT_INGRESS_BUSY) {
             send_ingress_busy_response_ng(response, grpc_request);
